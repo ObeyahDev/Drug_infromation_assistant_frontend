@@ -14,9 +14,13 @@ export type ErrorCode =
   | "RATE_LIMITED"
   | "INTERNAL_ERROR"
   | "RAG_UNAVAILABLE"
+  | "OCR_FAILED"
   | "GOOGLE_AUTH_DISABLED"
+  | "OCR_DISABLED"
   | "RAG_TIMEOUT"
   | "NETWORK_ERROR";
+
+export type UserRole = "user" | "admin";
 
 export interface PublicUser {
   id: string;
@@ -25,8 +29,46 @@ export interface PublicUser {
   emailVerified: boolean;
   avatarUrl: string | null;
   preferredLanguage: Language;
+  role: UserRole;
   hasPassword: boolean;
   createdAt: string;
+}
+
+export interface DrugDosage {
+  ageGroup: string;
+  dosageForm: string;
+  strength: string;
+  routeAndDirections: string;
+}
+
+export interface PublicDrug {
+  id: string;
+  nameEn: string;
+  nameAr: string;
+  activeIngredient: string;
+  indications: string[];
+  dosages: DrugDosage[];
+  sideEffects: string[];
+  interactions: string[];
+  warnings: string[];
+  sourceName: string | null;
+  sourceUrl: string;
+  createdById: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DrugInput {
+  nameEn: string;
+  nameAr: string;
+  activeIngredient: string;
+  indications: string[];
+  dosages: DrugDosage[];
+  sideEffects: string[];
+  interactions: string[];
+  warnings: string[];
+  sourceName?: string | null;
+  sourceUrl: string;
 }
 
 export interface PublicChat {

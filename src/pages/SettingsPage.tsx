@@ -135,6 +135,21 @@ export function SettingsPage() {
             </h2>
             <div className="flex flex-wrap items-center gap-2 text-[11px]">
               <span
+                className={`rounded-full px-2.5 py-0.5 font-semibold uppercase ${
+                  user?.role === "admin"
+                    ? "bg-teal-100 text-teal-800 dark:bg-teal-950/80 dark:text-teal-300"
+                    : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                }`}
+              >
+                {user?.role === "admin"
+                  ? lang === "ar"
+                    ? "أدمن (admin)"
+                    : "admin"
+                  : lang === "ar"
+                    ? "مستخدم (user)"
+                    : "user"}
+              </span>
+              <span
                 className={`rounded-full px-2.5 py-0.5 font-semibold ${
                   user?.emailVerified
                     ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300"
@@ -213,11 +228,7 @@ export function SettingsPage() {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
-              <span className="text-xs text-slate-400 dark:text-slate-500">
-                {t.settings.memberSince}:{" "}
-                {user?.createdAt ? new Date(user.createdAt).toLocaleDateString(lang) : "—"}
-              </span>
+            <div className="flex flex-wrap items-center gap-2 pt-2">
               <button
                 type="submit"
                 disabled={saving}
@@ -226,7 +237,45 @@ export function SettingsPage() {
                 {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 {t.settings.saveChanges}
               </button>
+              <span className="ms-auto text-xs text-slate-400 dark:text-slate-500">
+                {t.settings.memberSince}:{" "}
+                {user?.createdAt ? new Date(user.createdAt).toLocaleDateString(lang) : "—"}
+              </span>
             </div>
+
+            {user?.role === "admin" ? (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-4 py-3 text-xs dark:border-teal-800 dark:bg-teal-950/40">
+                <span className="font-semibold text-teal-900 dark:text-teal-200">
+                  {lang === "ar"
+                    ? "لديك صلاحية الإدارة — يمكنك إضافة وتعديل الأدوية."
+                    : "You have admin access — manage the supplemental drug catalog."}
+                </span>
+                <Link
+                  to="/admin"
+                  className="rounded-lg bg-teal-700 px-3 py-1.5 font-semibold text-white hover:bg-teal-800 dark:bg-teal-600"
+                >
+                  {lang === "ar" ? "فتح لوحة الأدمن" : "Open Admin Dashboard"}
+                </Link>
+              </div>
+            ) : (
+              <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+                {lang === "ar" ? (
+                  <>
+                    لإظهار وفتح <strong>لوحة الأدمن</strong> (<code>/admin</code>)، رقّي حسابك يدوياً من الباك إند بالأمر:
+                    <code className="ms-1 rounded bg-white px-1.5 py-0.5 font-mono text-teal-800 dark:bg-slate-900 dark:text-teal-300">
+                      npm run admin:promote -- {user?.email}
+                    </code>
+                  </>
+                ) : (
+                  <>
+                    To access the <strong>Admin Dashboard</strong> (<code>/admin</code>), promote your account from the backend:
+                    <code className="ms-1 rounded bg-white px-1.5 py-0.5 font-mono text-teal-800 dark:bg-slate-900 dark:text-teal-300">
+                      npm run admin:promote -- {user?.email}
+                    </code>
+                  </>
+                )}
+              </div>
+            )}
           </form>
         </section>
 

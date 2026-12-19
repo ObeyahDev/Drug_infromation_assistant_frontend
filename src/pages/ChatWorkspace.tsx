@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   AlertCircle,
   AlertTriangle,
+  Camera,
   Check,
   CheckCircle2,
   Clock,
@@ -10,14 +11,19 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  Mic,
+  MicOff,
   Pencil,
   Plus,
   RotateCcw,
   Search,
   Send,
   Settings,
+  ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
+  Volume2,
   X,
 } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo";
@@ -31,6 +37,78 @@ import { translateError } from "../lib/i18n";
 import type { Language, PublicChat, PublicMessage, RateLimitInfo } from "../types/api";
 
 const MAX_CHARS = 2000;
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionCtor = new () => BrowserSpeechRecognition;
+
+function getSpeechRecognition(): SpeechRecognitionCtor | null {
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+function cleanOcrText(raw: string): string {
+  // Remove ONLY asterisk characters while keeping all text inside intact.
+  return raw
+    .replace(/\*/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function deriveTitleFromQuestion(content: string): string {
+  const MAX = 50;
+  const normalized = content.replace(/\r\n/g, "\n").trim();
+
+  const ingMatch = normalized.match(/(?:المادة الفعالة|Active Ingredient)\s*:\s*([^\n]+)/i);
+  const strMatch = normalized.match(/(?:التركيز|Strength)\s*:\s*([^\n]+)/i);
+  if (ingMatch?.[1]) {
+    const ing = ingMatch[1].trim();
+    const str = strMatch?.[1]?.trim();
+    const invalid = /^(غير واضح|not visible|n\/a|-)$/i;
+    const cleanIng = !invalid.test(ing) ? ing : "";
+    const cleanStr = str && !invalid.test(str) ? str : "";
+    const ocrTitle = [cleanIng, cleanStr].filter(Boolean).join(" ").trim();
+    if (ocrTitle) {
+      const chars = Array.from(ocrTitle);
+      return chars.length <= MAX ? ocrTitle : `${chars.slice(0, MAX).join("").trimEnd()}…`;
+    }
+  }
+
+  const singleLine = normalized.replace(/\*/g, "").replace(/\s+/g, " ").trim();
+  const chars = Array.from(singleLine);
+  if (chars.length <= MAX) return singleLine;
+
+  const sliced = chars.slice(0, MAX).join("");
+  const lastSpace = sliced.lastIndexOf(" ");
+  const cleanCut = lastSpace > Math.floor(MAX * 0.6) ? sliced.slice(0, lastSpace) : sliced;
+  return `${cleanCut.trimEnd()}…`;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
 
 export function ChatWorkspace() {
   const { chatId: routeChatId } = useParams<{ chatId?: string }>();
@@ -65,7 +143,145 @@ export function ChatWorkspace() {
   const [sendError, setSendError] = useState<{ message: string; retryContent: string } | null>(null);
   const [rateLimit, setRateLimit] = useState<RateLimitInfo | null>(null);
 
+  // Voice STT / TTS & OCR state (strictly text-only sent to chat/RAG)
+  const [recording, setRecording] = useState(false);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [toolNotice, setToolNotice] = useState<string | null>(null);
+
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  // Auto-expand message box upwards as text grows (56px min -> 240px max)
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.min(240, Math.max(56, el.scrollHeight));
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > 240 ? "auto" : "hidden";
+  }, [draft]);
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+      window.speechSynthesis?.cancel();
+    };
+  }, []);
+
+  const toggleVoiceInput = () => {
+    setToolNotice(null);
+    if (recording) {
+      recognitionRef.current?.stop();
+      setRecording(false);
+      return;
+    }
+    const Ctor = getSpeechRecognition();
+    if (!Ctor) {
+      setToolNotice(
+        lang === "ar"
+          ? "المتصفح لا يدعم تحويل الصوت إلى نص. جرّب Chrome أو Edge."
+          : "Speech recognition is not supported in this browser. Try Chrome or Edge.",
+      );
+      return;
+    }
+    const rec = new Ctor();
+    rec.lang = messageLang === "ar" ? "ar-EG" : "en-US";
+    rec.continuous = false;
+    rec.interimResults = false;
+    rec.onresult = (event) => {
+      const parts: string[] = [];
+      for (let i = 0; i < event.results.length; i++) {
+        parts.push(event.results[i]?.[0]?.transcript ?? "");
+      }
+      const transcript = parts.join(" ").trim();
+      if (transcript) {
+        setDraft((prev) => `${prev ? `${prev} ` : ""}${transcript}`.slice(0, MAX_CHARS));
+      }
+    };
+    rec.onerror = () => {
+      setRecording(false);
+      setToolNotice(
+        lang === "ar"
+          ? "تعذّر التقاط الصوت. تأكد من صلاحية الميكروفون."
+          : "Could not capture speech. Please check microphone permissions.",
+      );
+    };
+    rec.onend = () => setRecording(false);
+    recognitionRef.current = rec;
+    setRecording(true);
+    rec.start();
+  };
+
+  const toggleSpeakMessage = (msg: PublicMessage) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setToolNotice(
+        lang === "ar"
+          ? "المتصفح لا يدعم نطق النصوص."
+          : "Text-to-speech is not supported in this browser.",
+      );
+      return;
+    }
+    if (speakingId === msg.id) {
+      window.speechSynthesis.cancel();
+      setSpeakingId(null);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const cleanText = msg.content.replace(/\*\*/g, "").replace(/[#`]/g, "");
+    const utterance = new SpeechSynthesisUtterance(cleanText);
+    utterance.lang = msg.language === "ar" ? "ar-EG" : "en-US";
+    utterance.onend = () => setSpeakingId(null);
+    utterance.onerror = () => setSpeakingId(null);
+    setSpeakingId(msg.id);
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const handleOcrFileChange = async (file: File | undefined) => {
+    if (!file) return;
+    setToolNotice(null);
+    const allowed = new Set(["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"]);
+    if (!allowed.has(file.type)) {
+      setToolNotice(
+        lang === "ar"
+          ? "يرجى اختيار صورة بصيغة JPG أو PNG أو WEBP."
+          : "Please select a JPG, PNG, or WEBP image.",
+      );
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      setToolNotice(
+        lang === "ar"
+          ? "حجم الصورة كبير جداً (الحد الأقصى 4 ميجابايت)."
+          : "Image is too large (max 4 MB).",
+      );
+      return;
+    }
+    setOcrLoading(true);
+    try {
+      const imageBase64 = await fileToBase64(file);
+      const res = await api.ocr.extract({
+        imageBase64,
+        mimeType: file.type as "image/jpeg" | "image/png" | "image/webp" | "image/heic" | "image/heif",
+        language: messageLang,
+      });
+      const extracted = cleanOcrText(res.data.text);
+      if (extracted) {
+        setDraft((prev) => `${prev ? `${prev}\n` : ""}${extracted}`.slice(0, MAX_CHARS));
+      }
+    } catch (err) {
+      setToolNotice(
+        err instanceof ApiError
+          ? translateError(err.code, lang, err.message)
+          : translateError("OCR_FAILED", lang),
+      );
+    } finally {
+      setOcrLoading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
 
   useEffect(() => {
     setMessageLang(lang);
@@ -193,13 +409,24 @@ export function ChatWorkspace() {
     setSending(true);
     setSendError(null);
 
+    const optimisticTitle = deriveTitleFromQuestion(content);
     let targetChatId = routeChatId;
     try {
       if (!targetChatId) {
         const created = await api.chats.create();
         targetChatId = created.data.chat.id;
-        setChats((prev) => [created.data.chat, ...prev]);
+        setChats((prev) => [
+          { ...created.data.chat, title: created.data.chat.title ?? optimisticTitle },
+          ...prev,
+        ]);
         navigate(`/app/chats/${targetChatId}`, { replace: true });
+      } else {
+        // Immediately show the generated title in sidebar & top bar as soon as the user sends.
+        setChats((prev) =>
+          prev.map((c) =>
+            c.id === targetChatId && c.title === null ? { ...c, title: optimisticTitle } : c,
+          ),
+        );
       }
 
       setDraft("");
@@ -208,6 +435,7 @@ export function ChatWorkspace() {
 
       setMessages((prev) => [...prev, res.data.userMessage, res.data.assistantMessage]);
 
+      // Refresh chats so auto-generated title and updatedAt ordering sync immediately in sidebar & top bar.
       const refreshedChat = await api.chats.get(targetChatId);
       setChats((prev) => {
         const rest = prev.filter((c) => c.id !== targetChatId);
@@ -520,6 +748,16 @@ export function ChatWorkspace() {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            {user?.role === "admin" && (
+              <Link
+                to="/admin"
+                title={lang === "ar" ? "لوحة إدارة الأدوية" : "Admin Drug Catalog"}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-2.5 text-xs font-semibold text-teal-800 transition hover:bg-teal-100 dark:border-teal-800 dark:bg-teal-950/60 dark:text-teal-300"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{lang === "ar" ? "الأدمن" : "Admin"}</span>
+              </Link>
+            )}
             <ThemeToggle />
             <LanguageToggle />
             <Link
@@ -652,6 +890,43 @@ export function ChatWorkspace() {
                         )}
                       </div>
                       <p className="whitespace-pre-wrap">{msg.content}</p>
+                      {!isUser && msg.status === "completed" && (
+                        <div className="mt-2 flex items-center justify-end border-t border-slate-100 pt-1.5 dark:border-slate-800">
+                          <button
+                            type="button"
+                            onClick={() => toggleSpeakMessage(msg)}
+                            title={
+                              speakingId === msg.id
+                                ? lang === "ar"
+                                  ? "إيقاف القراءة"
+                                  : "Stop speaking"
+                                : lang === "ar"
+                                  ? "قراءة الإجابة بالصوت"
+                                  : "Read answer aloud"
+                            }
+                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition cursor-pointer ${
+                              speakingId === msg.id
+                                ? "bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300"
+                                : "text-slate-400 hover:bg-slate-100 hover:text-teal-700 dark:hover:bg-slate-800 dark:hover:text-teal-300"
+                            }`}
+                          >
+                            {speakingId === msg.id ? (
+                              <Square className="h-3 w-3 fill-current" />
+                            ) : (
+                              <Volume2 className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {speakingId === msg.id
+                                ? lang === "ar"
+                                  ? "إيقاف"
+                                  : "Stop"
+                                : lang === "ar"
+                                  ? "استماع"
+                                  : "Listen"}
+                            </span>
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     {!isUser && msg.insufficientEvidence && (
@@ -714,8 +989,21 @@ export function ChatWorkspace() {
         {/* Composer */}
         <div className="shrink-0 border-t border-slate-200 bg-white px-4 py-3 sm:px-6 sm:py-4 dark:border-slate-800 dark:bg-slate-900">
           <form onSubmit={handleSubmit} className="mx-auto max-w-3xl">
+            {toolNotice && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">
+                <span>{toolNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setToolNotice(null)}
+                  className="text-amber-600 hover:text-amber-900 dark:text-amber-400 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
             <div className="rounded-2xl border border-slate-200 bg-slate-50 p-2 transition focus-within:border-teal-500 focus-within:bg-white focus-within:ring-2 focus-within:ring-teal-500/15 dark:border-slate-700 dark:bg-slate-800/70 dark:focus-within:border-teal-500 dark:focus-within:bg-slate-800">
               <textarea
+                ref={textareaRef}
                 rows={2}
                 value={draft}
                 maxLength={MAX_CHARS}
@@ -728,10 +1016,10 @@ export function ChatWorkspace() {
                 }}
                 placeholder={t.workspace.inputPlaceholder}
                 dir="auto"
-                className="w-full resize-none bg-transparent px-2.5 py-1.5 text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-500"
+                className="min-h-[56px] max-h-[240px] w-full resize-none bg-transparent px-2.5 py-1.5 text-sm leading-relaxed text-slate-900 outline-none placeholder:text-slate-400 transition-[height] duration-100 dark:text-slate-100 dark:placeholder:text-slate-500"
               />
               <div className="flex items-center justify-between gap-2 pt-1.5">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900">
                     {(["ar", "en"] as Language[]).map((code) => (
                       <button
@@ -748,6 +1036,60 @@ export function ChatWorkspace() {
                       </button>
                     ))}
                   </div>
+
+                  {/* Voice-to-Text (STT) — writes straight into textbox, never sends audio */}
+                  <button
+                    type="button"
+                    onClick={toggleVoiceInput}
+                    title={
+                      recording
+                        ? lang === "ar"
+                          ? "إيقاف التسجيل"
+                          : "Stop voice input"
+                        : lang === "ar"
+                          ? "تحدث لكتابة السؤال في المربع"
+                          : "Speak to type into message box"
+                    }
+                    className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition cursor-pointer ${
+                      recording
+                        ? "border-rose-300 bg-rose-50 text-rose-700 animate-pulse dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
+                        : "border-slate-200 bg-white text-slate-600 hover:border-teal-300 hover:text-teal-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                    }`}
+                  >
+                    {recording ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                    <span className="hidden sm:inline">
+                      {recording ? (lang === "ar" ? "جارٍ…" : "Listening…") : lang === "ar" ? "صوت" : "Voice"}
+                    </span>
+                  </button>
+
+                  {/* Gemini OCR — extracts text into textbox, never sends image to RAG */}
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => handleOcrFileChange(e.target.files?.[0])}
+                  />
+                  <button
+                    type="button"
+                    disabled={ocrLoading}
+                    onClick={() => fileInputRef.current?.click()}
+                    title={
+                      lang === "ar"
+                        ? "تصوير دواء أو رفع صورة لاستخراج النص (OCR)"
+                        : "Scan medication image to extract text (OCR)"
+                    }
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-[11px] font-semibold text-slate-600 transition hover:border-teal-300 hover:text-teal-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 cursor-pointer"
+                  >
+                    {ocrLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
+                    ) : (
+                      <Camera className="h-3.5 w-3.5" />
+                    )}
+                    <span className="hidden sm:inline">OCR</span>
+                  </button>
+
                   <span
                     className={`font-mono text-[10px] ${
                       draft.length > MAX_CHARS * 0.9 ? "text-amber-600 dark:text-amber-400" : "text-slate-400"

@@ -1,9 +1,11 @@
 import type {
+  DrugInput,
   ErrorCode,
   HealthData,
   Language,
   PageResult,
   PublicChat,
+  PublicDrug,
   PublicMessage,
   PublicUser,
   RateLimitInfo,
@@ -273,5 +275,44 @@ export const api = {
           body: JSON.stringify({ content, ...(language ? { language } : {}) }),
         },
       ),
+  },
+
+  ocr: {
+    extract: (payload: {
+      imageBase64: string;
+      mimeType: "image/jpeg" | "image/png" | "image/webp" | "image/heic" | "image/heif";
+      language?: Language;
+    }) =>
+      request<{ text: string; model: string }>("/ocr", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+  },
+
+  adminDrugs: {
+    list: (q?: string, limit = 50) => {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (q?.trim()) params.set("q", q.trim());
+      return request<{ items: PublicDrug[] }>(`/admin/drugs?${params.toString()}`, {
+        method: "GET",
+      });
+    },
+
+    create: (payload: DrugInput) =>
+      request<{ drug: PublicDrug }>("/admin/drugs", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    update: (drugId: string, payload: Partial<DrugInput>) =>
+      request<{ drug: PublicDrug }>(`/admin/drugs/${encodeURIComponent(drugId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }),
+
+    remove: (drugId: string) =>
+      request<null>(`/admin/drugs/${encodeURIComponent(drugId)}`, {
+        method: "DELETE",
+      }),
   },
 };
