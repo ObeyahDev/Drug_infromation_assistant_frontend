@@ -71,6 +71,14 @@ export interface DrugInput {
   sourceUrl: string;
 }
 
+export interface MissingDrugRequest {
+  id: string;
+  query: string;
+  language: Language;
+  status: string;
+  createdAt: string;
+}
+
 export interface PublicChat {
   id: string;
   title: string | null;

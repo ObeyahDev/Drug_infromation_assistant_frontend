@@ -68,26 +68,117 @@ function cleanOcrText(raw: string): string {
     .trim();
 }
 
+function humanizeAssistantText(raw: string): string {
+  const paragraphs: string[] = [];
+  const buffer: string[] = [];
+
+  const flush = () => {
+    if (!buffer.length) return;
+    const joined = buffer.join(" ").replace(/[ \t]{2,}/g, " ").trim();
+    if (joined) paragraphs.push(joined);
+    buffer.length = 0;
+  };
+
+  for (const rawLine of raw.split("\n")) {
+    let line = rawLine.replace(/\s*\[S\d+\]/gi, "").replace(/\*/g, "").trim();
+    if (!line) {
+      flush();
+      continue;
+    }
+    if (line.startsWith("⚠️")) {
+      flush();
+      paragraphs.push(line);
+      continue;
+    }
+    const wasBullet = /^(?:[•*▪▸►\-–—]+|\d+[.)])\s+/.test(line);
+    line = line
+      .replace(/^(?:[•*▪▸►\-–—]+|\d+[.)])\s+/, "")
+      .replace(/^\([أ-يa-zA-Z]\)\s*/, "")
+      .replace(/[ \t]{2,}/g, " ")
+      .trim();
+    if (!line) continue;
+
+    if (wasBullet) {
+      buffer.push(/[:：.!?؟،]$/.test(line) ? line : `${line}.`);
+    } else if (/[:：]$/.test(line)) {
+      flush();
+      buffer.push(line);
+    } else {
+      buffer.push(line);
+    }
+  }
+
+  flush();
+  return paragraphs.join("\n\n").trim();
+}
+
+function toSpokenText(raw: string): string {
+  return humanizeAssistantText(raw)
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/[⚠️•▪▸►#`]/g, " ")
+    .replace(/\(([أ-يa-zA-Z])\)/g, " ")
+    .replace(/\n+/g, ". ")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\.\s*\./g, ".")
+    .trim();
+}
+
+function pickVoice(lang: Language): SpeechSynthesisVoice | null {
+  const voices = window.speechSynthesis?.getVoices?.() ?? [];
+  if (!voices.length) return null;
+  if (lang === "ar") {
+    return (
+      voices.find((v) => v.name.toLowerCase().includes("majed")) ??
+      voices.find((v) => v.name.toLowerCase().includes("maged")) ??
+      voices.find((v) => v.name.toLowerCase().includes("tarik")) ??
+      voices.find((v) => v.lang.toLowerCase().startsWith("ar-001")) ??
+      voices.find((v) => v.lang.toLowerCase().startsWith("ar-eg")) ??
+      voices.find((v) => v.lang.toLowerCase().startsWith("ar-sa")) ??
+      voices.find((v) => v.lang.toLowerCase().startsWith("ar")) ??
+      null
+    );
+  }
+  // Prefer calm male English voices instead of fast defaults.
+  return (
+    voices.find((v) => v.name.toLowerCase().includes("daniel")) ??
+    voices.find((v) => v.name.toLowerCase().includes("aaron")) ??
+    voices.find((v) => v.name.toLowerCase().includes("fred")) ??
+    voices.find((v) => v.lang.toLowerCase().startsWith("en-us")) ??
+    voices.find((v) => v.lang.toLowerCase().startsWith("en")) ??
+    null
+  );
+}
+
 function deriveTitleFromQuestion(content: string): string {
   const MAX = 50;
   const normalized = content.replace(/\r\n/g, "\n").trim();
 
+  const nameMatch = normalized.match(/(?:اسم الدواء|Drug Name)\s*:\s*([^\n]+)/i);
   const ingMatch = normalized.match(/(?:المادة الفعالة|Active Ingredient)\s*:\s*([^\n]+)/i);
   const strMatch = normalized.match(/(?:التركيز|Strength)\s*:\s*([^\n]+)/i);
-  if (ingMatch?.[1]) {
-    const ing = ingMatch[1].trim();
-    const str = strMatch?.[1]?.trim();
+  if (nameMatch?.[1] || ingMatch?.[1]) {
     const invalid = /^(غير واضح|not visible|n\/a|-)$/i;
-    const cleanIng = !invalid.test(ing) ? ing : "";
-    const cleanStr = str && !invalid.test(str) ? str : "";
-    const ocrTitle = [cleanIng, cleanStr].filter(Boolean).join(" ").trim();
+    const rawName = nameMatch?.[1]?.trim() ?? "";
+    const rawIng = ingMatch?.[1]?.trim() ?? "";
+    const rawStr = strMatch?.[1]?.trim() ?? "";
+    const primary = !invalid.test(rawName) ? rawName : !invalid.test(rawIng) ? rawIng : "";
+    const cleanStr = rawStr && !invalid.test(rawStr) ? rawStr : "";
+    const ocrTitle = [primary, cleanStr].filter(Boolean).join(" ").trim();
     if (ocrTitle) {
       const chars = Array.from(ocrTitle);
       return chars.length <= MAX ? ocrTitle : `${chars.slice(0, MAX).join("").trimEnd()}…`;
     }
   }
 
-  const singleLine = normalized.replace(/\*/g, "").replace(/\s+/g, " ").trim();
+  // Remove common conversational filler prefixes for a cleaner instant optimistic title.
+  const singleLine = normalized
+    .replace(/\*/g, "")
+    .replace(/\s+/g, " ")
+    .replace(
+      /^(?:لو سمحت|من فضلك|ممكن تقولي|ممكن اعرف|عايز اعرف|عاوز اعرف|قولي|اشرحلي|كلمني عن|what (?:is|are)(?: the)?|can you (?:tell me|explain)(?: about)?|please explain|tell me about)\s+/i,
+      "",
+    )
+    .trim();
   const chars = Array.from(singleLine);
   if (chars.length <= MAX) return singleLine;
 
@@ -146,13 +237,31 @@ export function ChatWorkspace() {
   // Voice STT / TTS & OCR state (strictly text-only sent to chat/RAG)
   const [recording, setRecording] = useState(false);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [loadingTtsId, setLoadingTtsId] = useState<string | null>(null);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [toolNotice, setToolNotice] = useState<string | null>(null);
 
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const stopSpeaking = useCallback(() => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    window.speechSynthesis?.cancel();
+    setSpeakingId(null);
+    setLoadingTtsId(null);
+  }, []);
 
   // Auto-expand message box upwards as text grows (56px min -> 240px max)
   useEffect(() => {
@@ -167,9 +276,9 @@ export function ChatWorkspace() {
   useEffect(() => {
     return () => {
       recognitionRef.current?.stop();
-      window.speechSynthesis?.cancel();
+      stopSpeaking();
     };
-  }, []);
+  }, [stopSpeaking]);
 
   const toggleVoiceInput = () => {
     setToolNotice(null);
@@ -215,7 +324,40 @@ export function ChatWorkspace() {
     rec.start();
   };
 
-  const toggleSpeakMessage = (msg: PublicMessage) => {
+  const toggleSpeakMessage = async (msg: PublicMessage) => {
+    setToolNotice(null);
+    if (speakingId === msg.id || loadingTtsId === msg.id) {
+      stopSpeaking();
+      return;
+    }
+
+    const cleanText = toSpokenText(msg.content);
+    if (!cleanText) return;
+
+    const hasArabicChars = /[\u0600-\u06FF]/.test(cleanText);
+    const targetLang: Language = hasArabicChars ? "ar" : msg.language;
+
+    stopSpeaking();
+    setLoadingTtsId(msg.id);
+
+    // Primary: backend native male voice audio (Majed for AR, Daniel/Aaron for EN at calm pace).
+    try {
+      const blob = await api.tts.speak(cleanText, targetLang);
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      audioUrlRef.current = url;
+      audio.onended = () => stopSpeaking();
+      audio.onerror = () => stopSpeaking();
+      setLoadingTtsId(null);
+      setSpeakingId(msg.id);
+      await audio.play();
+      return;
+    } catch {
+      setLoadingTtsId(null);
+    }
+
+    // Fallback: browser Web Speech API with calm male voices.
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
       setToolNotice(
         lang === "ar"
@@ -224,15 +366,16 @@ export function ChatWorkspace() {
       );
       return;
     }
-    if (speakingId === msg.id) {
-      window.speechSynthesis.cancel();
-      setSpeakingId(null);
-      return;
-    }
-    window.speechSynthesis.cancel();
-    const cleanText = msg.content.replace(/\*\*/g, "").replace(/[#`]/g, "");
+
     const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.lang = msg.language === "ar" ? "ar-EG" : "en-US";
+    const voice = pickVoice(targetLang);
+    if (voice) {
+      utterance.voice = voice;
+      utterance.lang = voice.lang;
+    } else {
+      utterance.lang = targetLang === "ar" ? "ar-001" : "en-GB";
+    }
+    utterance.rate = targetLang === "ar" ? 0.92 : 0.85;
     utterance.onend = () => setSpeakingId(null);
     utterance.onerror = () => setSpeakingId(null);
     setSpeakingId(msg.id);
@@ -889,7 +1032,9 @@ export function ChatWorkspace() {
                           </span>
                         )}
                       </div>
-                      <p className="whitespace-pre-wrap">{msg.content}</p>
+                      <p className="whitespace-pre-wrap">
+                        {isUser ? msg.content : humanizeAssistantText(msg.content)}
+                      </p>
                       {!isUser && msg.status === "completed" && (
                         <div className="mt-2 flex items-center justify-end border-t border-slate-100 pt-1.5 dark:border-slate-800">
                           <button
@@ -910,19 +1055,25 @@ export function ChatWorkspace() {
                                 : "text-slate-400 hover:bg-slate-100 hover:text-teal-700 dark:hover:bg-slate-800 dark:hover:text-teal-300"
                             }`}
                           >
-                            {speakingId === msg.id ? (
+                            {loadingTtsId === msg.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
+                            ) : speakingId === msg.id ? (
                               <Square className="h-3 w-3 fill-current" />
                             ) : (
                               <Volume2 className="h-3.5 w-3.5" />
                             )}
                             <span>
-                              {speakingId === msg.id
+                              {loadingTtsId === msg.id
                                 ? lang === "ar"
-                                  ? "إيقاف"
-                                  : "Stop"
-                                : lang === "ar"
-                                  ? "استماع"
-                                  : "Listen"}
+                                  ? "جارٍ…"
+                                  : "Loading…"
+                                : speakingId === msg.id
+                                  ? lang === "ar"
+                                    ? "إيقاف"
+                                    : "Stop"
+                                  : lang === "ar"
+                                    ? "استماع"
+                                    : "Listen"}
                             </span>
                           </button>
                         </div>

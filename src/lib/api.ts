@@ -3,6 +3,7 @@ import type {
   ErrorCode,
   HealthData,
   Language,
+  MissingDrugRequest,
   PageResult,
   PublicChat,
   PublicDrug,
@@ -289,6 +290,25 @@ export const api = {
       }),
   },
 
+  tts: {
+    speak: async (text: string, language?: Language): Promise<Blob> => {
+      const headers = new Headers({ "Content-Type": "application/json" });
+      if (inMemoryAccessToken) {
+        headers.set("Authorization", `Bearer ${inMemoryAccessToken}`);
+      }
+      const res = await fetch(`${API_PREFIX}/tts`, {
+        method: "POST",
+        headers,
+        credentials: "include",
+        body: JSON.stringify({ text, ...(language ? { language } : {}) }),
+      });
+      if (!res.ok) {
+        throw new ApiError("INTERNAL_ERROR", `TTS failed (${res.status})`, res.status);
+      }
+      return res.blob();
+    },
+  },
+
   adminDrugs: {
     list: (q?: string, limit = 50) => {
       const params = new URLSearchParams({ limit: String(limit) });
@@ -314,5 +334,16 @@ export const api = {
       request<null>(`/admin/drugs/${encodeURIComponent(drugId)}`, {
         method: "DELETE",
       }),
+
+    listRequests: () =>
+      request<{ items: MissingDrugRequest[] }>("/admin/drugs/requests", {
+        method: "GET",
+      }),
+
+    resolveRequest: (requestId: string) =>
+      request<null>(
+        `/admin/drugs/requests/${encodeURIComponent(requestId)}/resolve`,
+        { method: "PATCH" },
+      ),
   },
 };

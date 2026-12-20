@@ -4,6 +4,7 @@ import { useLanguage } from "../contexts/LanguageContext";
 import { AdminHeader } from "../features/admin/components/AdminHeader";
 import { DrugCard } from "../features/admin/components/DrugCard";
 import { DrugFormModal } from "../features/admin/components/DrugFormModal";
+import { MissingRequestsPanel } from "../features/admin/components/MissingRequestsPanel";
 import { useAdminDrugs } from "../features/admin/hooks/useAdminDrugs";
 import { createEmptyDrugForm, drugToForm } from "../features/admin/utils";
 import type { DrugInput, PublicDrug } from "../types/api";
@@ -21,6 +22,18 @@ export function AdminDrugsPage() {
   const openCreate = () => {
     setEditingId(null);
     setInitialForm(createEmptyDrugForm());
+    setModalOpen(true);
+  };
+
+  const openCreateFromQuery = (query: string) => {
+    setEditingId(null);
+    const base = createEmptyDrugForm();
+    const hasArabic = /[\u0600-\u06FF]/.test(query);
+    setInitialForm({
+      ...base,
+      nameAr: hasArabic ? query.slice(0, 120) : "",
+      nameEn: hasArabic ? "" : query.slice(0, 120),
+    });
     setModalOpen(true);
   };
 
@@ -69,6 +82,8 @@ export function AdminDrugsPage() {
             {success}
           </div>
         )}
+
+        <MissingRequestsPanel lang={lang} onAddFromRequest={openCreateFromQuery} />
 
         <div className="relative max-w-md">
           <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
